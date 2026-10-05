@@ -35,6 +35,7 @@ metadata {
         capability "Battery"
         capability "VoltageMeasurement"
         capability "Temperature Measurement"
+        capability "RelativeHumidityMeasurement"
         
         capability "PowerMeter"
         capability "EnergyMeter"
@@ -187,14 +188,14 @@ def processData(data) {
         "pv.v": "SolarVolt",
         "pvGenToday": "SolarWattToday",
         "pvGenTotal": "Total Solar Generation",
-        "sn.ah": "Ambient Humidity",
+        "sn.ah": "Humidity",
         "sn.ap": "Ambient Pressure",
         "sn.at": "Ambient Temp",
         "t": "Timestamp"
     ]
 
-    def alertValues = ["SolarWattToday","BatteryAmp","BatteryVolt","SolarAmp","SolarVolt","SolarWatt"]
-
+    def alertValues = ["SolarWattToday","BatteryAmp","BatteryVolt","SolarAmp","SolarVolt","SolarWatt","Humidity"]
+                       
     // Parse JSON data
     def slurper = new JsonSlurper()
     def json = slurper.parseText(data)

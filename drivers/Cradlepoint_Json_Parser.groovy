@@ -90,7 +90,7 @@ def parse(String description) {
         return null
     }
     
-    state["LastUpdated"] = now()
+    state["LastUpdated"] = new Date().format('yyyy-MM-dd HH:mm:ss', location.timeZone)
     
     try {
         def jsd = parseJson(body)
@@ -437,3 +437,4 @@ def BigDecimal convertToDecimal(BigDecimal degree, BigDecimal minute, BigDecimal
     }
     return decimal
 }
+
