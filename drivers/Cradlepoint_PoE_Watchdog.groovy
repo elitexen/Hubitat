@@ -8,6 +8,8 @@ import hubitat.helper.NetworkUtils
  * - "online" attribute: "on"/"off" (boolean-ish) mirrors the ping reachability
  * - "switch" capability reflects PoE state for the configured router port
  * - Auto-cycles PoE exactly once per outage (first retry pass, if still offline)
+ * - Loop guard: the ping loop re-schedules itself with runIn(); a cron job every
+ *   10 minutes restarts it if a run was lost (e.g. hub restart mid-ping)
  */
 
 metadata {
@@ -37,11 +39,14 @@ metadata {
         attribute "lastPingTimeout", "string"       // kept for compatibility
         attribute "consecutiveFails", "number"
         attribute "consecutiveSuccesses", "number"
+        attribute "loopRestarts", "number"          // times the loop guard restarted a stalled loop
+        attribute "lastLoopRestartAt", "string"
 
         // Commands
         command "manuallyCyclePoE"
         command "forceRetryLoopOnce"   // debug: forces retry logic once
         command "resetCounters"
+        command "simulateStall"        // test: stops the ping loop; the loop guard restarts it
     }
 
     preferences {
@@ -95,6 +100,7 @@ def initialize() {
     state.consecutiveFails = (state.consecutiveFails ?: 0)
     state.consecutiveSuccesses = (state.consecutiveSuccesses ?: 0)
     state.wasOnline = (state.wasOnline != null ? state.wasOnline : true)
+    state.lastPingStartTs = now()
 
     // Emit current totals as seconds
     sendEvent(name:"totalOnlineSeconds", value: (state.totalOnlineMs/1000) as long)
@@ -104,6 +110,7 @@ def initialize() {
 
     if (infoLogging) log.info "Initializing ping monitor for ${ipToPing} (normal=${normalIntervalSec}s, retry=${retryIntervalSec}s)"
     startNormalLoop()
+    schedule("0 */10 * ? * *", "loopGuard")
 }
 
 /* ===================== Scheduling Helpers ===================== */
@@ -140,6 +147,7 @@ def pingOnce(Boolean isRetry=false) {
         return
     }
     state.isPinging = true
+    state.lastPingStartTs = now()
 
     Boolean ok = false
 	if (debugLogging) log.debug "Starting ping ${ipToPing}"
@@ -219,6 +227,38 @@ def pingOnce(Boolean isRetry=false) {
 }
 
 
+
+/* ===================== Loop Guard ===================== */
+
+// Cron handler (every 10 min). The ping loop re-schedules itself with runIn(), so a
+// single lost run stops it for good. Restart it if no ping has started for 2 intervals.
+def loopGuard() {
+    Long last = (state.lastPingStartTs ?: 0L) as Long
+    int interval = Math.max(safeInt(normalIntervalSec, 300), safeInt(retryIntervalSec, 60))
+    long staleMs = (interval * 2L + 120L) * 1000L
+    long ageSec = ((now() - last) / 1000L) as long
+    if (now() - last <= staleMs) {
+        if (debugLogging) log.debug "Loop guard: last ping started ${ageSec}s ago, OK"
+        return
+    }
+    log.warn "Loop guard: no ping for ${ageSec}s; restarting the ping loop"
+    state.loopRestarts = (state.loopRestarts ?: 0) + 1
+    sendEvent(name: "loopRestarts", value: state.loopRestarts as int)
+    sendEvent(name: "lastLoopRestartAt", value: new Date(now()).format("yyyy-MM-dd HH:mm:ss", location.timeZone))
+    unschedule("pingOnce")
+    unschedule("retryTick")
+    state.isPinging = false
+    state.inRetryLoop = false
+    startNormalLoop()
+}
+
+def simulateStall() {
+    // Breaks the loop the way a lost runIn() would. Run loopGuard (or wait for its cron) to recover.
+    log.warn "simulateStall: ping loop stopped for a loop guard test"
+    unschedule("pingOnce")
+    unschedule("retryTick")
+    state.lastPingStartTs = 0L
+}
 
 /* ===================== State Transitions & Accounting ===================== */
 
@@ -389,7 +429,8 @@ private togglePoE(boolean enable) {
             "Accept": "application/json"
         ],
         body: payload,
-        contentType: "application/x-www-form-urlencoded",
+        requestContentType: "application/x-www-form-urlencoded",
+        contentType: "application/json",   // the router replies with JSON
         ignoreSSLIssues: true
     ]
 

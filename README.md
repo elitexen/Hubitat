@@ -9,7 +9,7 @@ Custom Hubitat Elevation drivers for RV and off-grid equipment.
 | Teltonika Json Parser | [`drivers/Teltonika_Json_Parser.groovy`](drivers/Teltonika_Json_Parser.groovy) | Same as the Cradlepoint parser, for Teltonika routers. |
 | SnekTek Solar Module | [`drivers/SnekTek_Solar_Module.groovy`](drivers/SnekTek_Solar_Module.groovy) | Reads solar and battery data from a SnekTek module's `/cur_data` JSON endpoint. |
 | Cradlepoint Local API (HTTP) [ASYNC] | [`drivers/Cradlepoint_Local_API_Async.groovy`](drivers/Cradlepoint_Local_API_Async.groovy) | Polls a Cradlepoint router's local REST API (`/api/...`) asynchronously: GPS, cellular signal, PoE/Ethernet port status and client counts. |
-| Cradlepoint PoE Watchdog | [`drivers/Cradlepoint_PoE_Watchdog.groovy`](drivers/Cradlepoint_PoE_Watchdog.groovy) | Pings a device powered from a Cradlepoint PoE port and power-cycles that port once per outage. Exposes PoE state as a switch, plus online status and metrics. |
+| Cradlepoint PoE Watchdog | [`drivers/Cradlepoint_PoE_Watchdog.groovy`](drivers/Cradlepoint_PoE_Watchdog.groovy) | Pings a device powered from a Cradlepoint PoE port and power-cycles that port once per outage. Exposes PoE state as a switch, plus online status and metrics. A 10-minute guard restarts the ping loop if it stalls. |
 | Junctek KM-F Telnet Monitor | [`drivers/Junctek_KMF_Telnet_Monitor.groovy`](drivers/Junctek_KMF_Telnet_Monitor.groovy) | Reads a Junctek KM-F battery monitor's `:A=` stream over raw TCP: voltage, current, power, remaining Ah/kWh and state of charge. |
 
 ## Installing
