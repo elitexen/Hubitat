@@ -20,10 +20,20 @@ Custom Hubitat Elevation drivers for RV and off-grid equipment.
 
 ## MagWeb Network Relay notes
 
-- The MagWeb's XPort must accept incoming connections on its data port (default `4020`). The driver opens a raw TCP socket and decodes the binary stream it receives.
-- When the stream stalls, the driver re-runs the XPort setup menu's save-and-exit (telnet port `9999`), which resets the XPort.
-- `DataStale` becomes `true` when packets keep arriving but none of the readings change for 15 minutes. That happens when the MagWeb loses the Magnum network and keeps replaying its last snapshot. The packet's 16-bit sequence counter (bytes 6–7) and checksum are ignored in that comparison. `LastChange` records the last real change.
-- The **Run XPort recovery when data is stale** preference (off by default) runs the recovery at most once an hour while the data is stale.
+- The MagWeb's XPort must accept incoming connections on its data port (default `4020`). The driver opens a raw TCP socket and decodes the binary stream it receives. It reassembles the stream into whole 127-byte frames: they start with `23 4D` (`#M`), and byte 4 holds the frame length. A fragment is never decoded as if it were a frame.
+- **Battery monitor (BMK) check.** When no ME-BMK is on the Magnum network, the MagWeb still sends the BMK block, filled with leftover memory (for example 190.24 V, 186 %, ‑3175.5 A). The driver accepts the block only if the state of charge is 0–100 % and the BMK voltage agrees with the inverter's DC volts (within 2 V or 15 %). Otherwise it does three things:
+  - sets `BmkStatus` to `not present`;
+  - publishes the inverter's DC volts as `voltage`, with `VoltageSource` `Inverter`;
+  - clears `battery`, `current`, `power`, `energy` and `RemainingAh`, and sets `EnergyRate` to `BMK not present`.
+- Bytes 8–19 are per-device network status. `FF` means the device is not on the network. Bytes 10 (inverter) and 15 (remote) change on every packet. They show up in state as `networkStatus`. Bytes 57–58 are the ARC remote's clock (`RemoteTime`).
+- `DataStale` becomes `true` in two cases:
+  - packets keep arriving but none of the readings change for 15 minutes. That happens when the MagWeb loses the Magnum network and keeps replaying its last snapshot. The comparison ignores the sequence counter (bytes 6–7), the network status bytes (8–19) and the checksum. The ARC clock changes the data once a minute, so healthy data never looks stale. `LastChange` is published at most every 5 minutes; `state.lastChangeAt` has the exact time.
+  - no packets arrive for 10 minutes.
+- When packets stop, the driver reconnects the socket after 2 minutes, then backs off: 4, 8, then 15 minutes between attempts.
+- The **Run XPort recovery** preference is off by default. When it is on, the driver runs the XPort setup menu's save-and-exit (telnet port `9999`), which resets the XPort. It does this at most once an hour, while the stream is stopped or the data is stale.
+- **Hub throttling.** While the hub flags the device for "excessive hub load", Hubitat throws `LimitExceededException` from `sendEvent()`. The driver catches it and logs it at most every 10 minutes. It keeps its receive time in memory, so the heartbeat does not mistake the throttling for a dead stream. A hub reboot clears the throttling.
+- `updated()`, `configure()` and `initialize()` reset only the connection tracking. They no longer clear every attribute, which happened on each hub boot. The **clearState** command still does a full wipe.
+- The MagWeb on the RV network is the XPort at `192.168.1.11` (MAC `00:80:A3:…`). `10.10.10.11` is the Junctek KM-F's Wi-Fi module.
 
 ## License
 

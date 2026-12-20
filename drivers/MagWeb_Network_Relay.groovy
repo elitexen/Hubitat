@@ -19,13 +19,36 @@
 import hubitat.device.HubAction
 import hubitat.device.Protocol
 import groovy.transform.Field
+import java.util.concurrent.ConcurrentHashMap
 
 @Field static final String RETRY_CRON = '0/15 * * * * ? *'
+// No packet for this long (the MagWeb sends one about every 30 s) means the stream has stopped.
 @Field static final Long STALE_STREAM_MS = 120000L
-// Packets still arriving but byte-for-byte identical for this long means the MagWeb lost the
-// Magnum network and is replaying its last snapshot (seen Sep 2026: frozen for weeks).
+// Socket reconnects back off from STALE_STREAM_MS, doubling up to this. Reconnecting every minute
+// for hours (Dec 2026, while the hub was throttling this driver) is enough to wedge an XPort.
+@Field static final Long MAX_RECONNECT_BACKOFF_MS = 15L * 60L * 1000L
+// No packet for this long, after the socket reconnects, triggers the XPort save/exit (if enabled).
+@Field static final Long DEAD_STREAM_RECOVERY_MS = 10L * 60L * 1000L
+// Packets still arriving but with none of the readings changing for this long means the MagWeb lost
+// the Magnum network and is replaying its last snapshot (seen Sep 2026: frozen for weeks).  The ARC
+// remote's clock is in every packet, so healthy data changes at least once a minute.
 @Field static final Long STALE_DATA_MS = 15L * 60L * 1000L
 @Field static final Long STALE_RECOVERY_INTERVAL_MS = 60L * 60L * 1000L
+@Field static final Long LAST_CHANGE_EVENT_INTERVAL_MS = 5L * 60L * 1000L
+@Field static final Long THROTTLE_LOG_INTERVAL_MS = 10L * 60L * 1000L
+
+// The MagWeb frame starts with '#M' and byte 4 holds the frame length (0x7F = 127 bytes).
+@Field static final String FRAME_START = '234D'
+@Field static final Integer FRAME_LENGTH_INDEX = 4
+@Field static final Integer MAX_FRAME_BUFFER_CHARS = 2048
+
+/*
+ * Per-device runtime values kept in memory.  They survive a method that throws (for example the
+ * hub's LimitExceededException while it is throttling the device), unlike state, which is only saved
+ * when the method returns.  Losing state.lastRxMs that way made the heartbeat think the stream was
+ * dead and reconnect every minute.
+ */
+@Field static final ConcurrentHashMap<String, Map> runtimeCache = new ConcurrentHashMap<String, Map>()
 
 @Field static final List<Map> magWebFields = [
     [index: 20,  name: 'InverterStatus',                size: 1, type: 'lookup',      converter: 'getInverterStatus'],
@@ -60,21 +83,40 @@ import groovy.transform.Field
     [index: 54,  name: 'ChargerAbsorbTime',             size: 1, type: 'unsigned',    scale: 0.1G],
     [index: 55,  name: 'ChargerHours',                  size: 1, type: 'unsigned'],
     [index: 56,  name: 'ChargerMin',                    size: 1, type: 'unsigned'],
-    [index: 57,  name: 'GenRunTime',                    size: 1, type: 'unsigned'],
-    [index: 58,  name: 'GenStartTemp',                  size: 1, type: 'unsigned'],
+    // Bytes 57-58 are the ARC remote's clock (hour, minute); they were labelled GenRunTime and
+    // GenStartTemp before.  Matched against the hub clock in Dec 2026.
+    [index: 57,  name: 'RemoteClockHour',               size: 1, type: 'unsigned'],
+    [index: 58,  name: 'RemoteClockMinute',             size: 1, type: 'unsigned'],
     [index: 59,  name: 'GenStartVolt',                  size: 1, type: 'unsigned',    scale: 0.1G],
     [index: 60,  name: 'GenQuietHours',                 size: 1, type: 'unsigned'],
     [index: 91,  name: 'BatterySize',                   size: 1, type: 'unsigned',    scale: 10G,   publish: true],
-    [index: 104, name: 'StateOfCharge',                 size: 1, type: 'unsigned',    aliases: ['battery'], publishAliases: ['battery']],
-    [index: 105, name: 'BatteryVolts',                  size: 2, type: 'unsigned',    scale: 0.01G, aliases: ['voltage'], formatAliases: [voltageStr: 'voltageString'], publishAliases: ['voltage', 'voltageStr']],
-    [index: 107, name: 'BatteryAmps',                   size: 2, type: 'signed',      scale: 0.1G,  aliases: ['current'], publishAliases: ['current']],
-    [index: 109, name: 'BatteryMinVolts',               size: 2, type: 'unsigned',    scale: 0.01G],
-    [index: 111, name: 'BatteryMaxVolts',               size: 2, type: 'unsigned',    scale: 0.01G],
-    [index: 113, name: 'BatteryAmpHourInOut',           size: 2, type: 'signed'],
-    [index: 115, name: 'BatteryAmpHourTrip',            size: 2, type: 'unsigned',    scale: 0.1G],
-    [index: 117, name: 'BatteryAmpHourCumulative',      size: 2, type: 'unsigned',    scale: 0.1G],
-    [index: 119, name: 'BatteryMonitorRevision',        size: 1, type: 'unsigned',    scale: 0.1G],
-    [index: 120, name: 'BatteryMonitorFault',           size: 1, type: 'unsigned']
+    /*
+     * Battery monitor (ME-BMK) block.  When the BMK is not on the Magnum network the MagWeb still
+     * sends these bytes, filled with whatever is left in its memory (Nov-Dec 2026: 190.24 V,
+     * 186 %, -3175.5 A).  parserMagWebLocal() drops the whole group unless it passes bmkLooksValid().
+     */
+    [index: 104, name: 'StateOfCharge',                 size: 1, type: 'unsigned',    group: 'bmk', aliases: ['battery']],
+    [index: 105, name: 'BatteryVolts',                  size: 2, type: 'unsigned',    group: 'bmk', scale: 0.01G],
+    [index: 107, name: 'BatteryAmps',                   size: 2, type: 'signed',      group: 'bmk', scale: 0.1G,  aliases: ['current']],
+    [index: 109, name: 'BatteryMinVolts',               size: 2, type: 'unsigned',    group: 'bmk', scale: 0.01G],
+    [index: 111, name: 'BatteryMaxVolts',               size: 2, type: 'unsigned',    group: 'bmk', scale: 0.01G],
+    [index: 113, name: 'BatteryAmpHourInOut',           size: 2, type: 'signed',      group: 'bmk'],
+    [index: 115, name: 'BatteryAmpHourTrip',            size: 2, type: 'unsigned',    group: 'bmk', scale: 0.1G],
+    [index: 117, name: 'BatteryAmpHourCumulative',      size: 2, type: 'unsigned',    group: 'bmk', scale: 0.1G],
+    [index: 119, name: 'BatteryMonitorRevision',        size: 1, type: 'unsigned',    group: 'bmk', scale: 0.1G],
+    [index: 120, name: 'BatteryMonitorFault',           size: 1, type: 'unsigned',    group: 'bmk']
+]
+
+/*
+ * Values that only mean something when the BMK is present.  With no BMK they are published as null
+ * (Home Assistant shows "unknown") instead of the junk the MagWeb sends.
+ */
+@Field static final List<String> bmkPublishAttrs = [
+    'battery',
+    'current',
+    'energy',
+    'power',
+    'RemainingAh'
 ]
 
 
@@ -97,11 +139,13 @@ import groovy.transform.Field
 @Field static final List<String> publishAttrs = [
     'voltage',
     'voltageStr',
+    'VoltageSource',
     'current',
     'energy',
     'power',
     'EnergyRate',
     'battery',
+    'BmkStatus',
     'LastUpdate',
     'BatterySize',
     'RemainingAh',
@@ -159,7 +203,10 @@ import groovy.transform.Field
     'ParallelThreshold',
     'power',
     'RemainingAh',
+    'RemoteClockHour',
+    'RemoteClockMinute',
     'RemoteInverterStatus',
+    'RemoteTime',
     'RemoteVersion',
     'SearchWatts',
     'ShoreAmpsAC',
@@ -172,6 +219,11 @@ import groovy.transform.Field
     'RecoveryStatus',
     'voltage',
     'voltageStr',
+    'VoltageSource',
+    'BmkStatus',
+    'bmkHeader',
+    'networkStatus',
+    'frameBuffer',
 
     // Legacy tile names / older state names
     'SoC',
@@ -193,6 +245,8 @@ import groovy.transform.Field
 @Field static final List<String> clearAttrs = [
     'voltage',
     'voltageStr',
+    'VoltageSource',
+    'BmkStatus',
     'current',
     'energy',
     'power',
@@ -286,6 +340,8 @@ metadata {
 
         attribute 'voltage', 'number'
         attribute 'voltageStr', 'text'
+        attribute 'VoltageSource', 'string'
+        attribute 'BmkStatus', 'string'
         attribute 'current', 'number'
         attribute 'energy', 'number'
         attribute 'power', 'number'
@@ -321,8 +377,6 @@ metadata {
         attribute 'CutOutLowVoltAC', 'number'
 
         attribute 'GenQuietHours', 'number'
-        attribute 'GenRunTime', 'number'
-        attribute 'GenStartTemp', 'number'
         attribute 'GenStartVolt', 'number'
 
         attribute 'InverterAmpsDC', 'number'
@@ -365,14 +419,16 @@ metadata {
 
 preferences {
     section('MagWeb Address') {
-        input 'IP', 'text', title: 'IP Address', required: true, defaultValue: '10.10.10.11'
+        // The MagWeb's Lantronix XPort (MAC 00:80:A3:...).  10.10.10.11 on the RV network is the
+        // Junctek KM-F's Wi-Fi module, not the MagWeb.
+        input 'IP', 'text', title: 'IP Address', required: true, defaultValue: '192.168.1.11'
         input 'Port', 'text', title: 'Data Port', required: true, defaultValue: '4020'
         input 'TelnetPort', 'text', title: 'XPort Setup Telnet Port', required: true, defaultValue: '9999'
     }
 
     section('Status') {
         input name: 'pollingEnable', type: 'bool', title: 'Enable Listening / Reconnect', defaultValue: true
-        input name: 'autoRecoverStale', type: 'bool', title: 'Run XPort recovery (at most hourly) when data is stale', defaultValue: false
+        input name: 'autoRecoverStale', type: 'bool', title: 'Run XPort recovery (at most hourly) when the stream stops or the data is stale', defaultValue: false
     }
 
     section('Debugging') {
@@ -426,11 +482,76 @@ private void safeUnscheduleReconnect() {
     }
 }
 
+/* ------------------------------ runtime cache ------------------------------ */
+
+private Map rt() {
+    String key = device.id as String
+    Map m = runtimeCache.get(key)
+
+    if (m == null) {
+        runtimeCache.putIfAbsent(key, new ConcurrentHashMap())
+        m = runtimeCache.get(key)
+    }
+
+    return m
+}
+
+private Long rtLong(String key) {
+    Object v = rt().get(key)
+    return v == null ? 0L : (v as Long)
+}
+
+private void rtPut(String key, Object value) {
+    // ConcurrentHashMap refuses null values.
+    if (value == null) {
+        rt().remove(key)
+    } else {
+        rt().put(key, value)
+    }
+}
+
+/*
+ * Whether the raw socket is believed open: set when connect() returns, cleared by socketStatus()
+ * on close or failure.  (interfaces.rawSocket has no documented "connected" property.)
+ */
 private boolean isRawSocketConnected() {
-    try {
-        return interfaces.rawSocket?.connected == true
-    } catch (ignored) {
-        return false
+    return rt().get('socketOpen') == true
+}
+
+/*
+ * Hubitat throws LimitExceededException from sendEvent() and friends while it is throttling a
+ * device for "excessive hub load".  Catch it so the method still returns (and saves state), and
+ * log it at most every THROTTLE_LOG_INTERVAL_MS instead of on every packet.
+ */
+private void handleHubException(String where, Throwable e) {
+    // e.toString() is "com.hubitat.app.exception.LimitExceededException: Device N generates ...".
+    String desc = e?.toString() ?: ''
+
+    if (!desc.contains('LimitExceeded') && !desc.contains('excessive hub load')) {
+        logErr("${where} failed", e)
+        return
+    }
+
+    Long t = now()
+    Long count = rtLong('throttleCount') + 1L
+    rtPut('throttleCount', count)
+    if (rtLong('throttledSinceMs') <= 0L) rtPut('throttledSinceMs', t)
+
+    if ((t - rtLong('throttleLoggedMs')) >= THROTTLE_LOG_INTERVAL_MS) {
+        rtPut('throttleLoggedMs', t)
+        int mins = ((t - rtLong('throttledSinceMs')) / 60000L) as int
+        log.error "Hub is throttling this device for excessive load (${count} blocked calls over ${mins} min, last in ${where}). " +
+            'Packets are still being received; values resume when the hub lifts the limit (a hub reboot clears it).'
+    }
+}
+
+private void noteThrottleCleared() {
+    if (rtLong('throttledSinceMs') > 0L) {
+        int mins = ((now() - rtLong('throttledSinceMs')) / 60000L) as int
+        logInfo "Hub stopped throttling this device after ${mins} min (${rtLong('throttleCount')} blocked calls)"
+        rtPut('throttledSinceMs', null)
+        rtPut('throttleCount', null)
+        rtPut('throttleLoggedMs', null)
     }
 }
 
@@ -446,43 +567,105 @@ private int getSetupTelnetPort() {
     return ((settings?.TelnetPort ?: '9999').toString().trim() ?: '9999').toInteger()
 }
 
+/*
+ * Last packet time.  The in-memory copy is set first in parse(), so it is right even when the rest
+ * of parse() throws and state is not saved.
+ */
 private Long getLastRxMs() {
+    Long fromState = 0L
+
     try {
-        return (state.lastRxMs ?: 0L) as Long
+        fromState = (state.lastRxMs ?: 0L) as Long
     } catch (ignored) {
-        return 0L
+        fromState = 0L
     }
+
+    return Math.max(fromState, rtLong('lastRxMs'))
 }
 
-private boolean streamLooksStale() {
-    Long lastRxMs = getLastRxMs()
-
-    if (lastRxMs <= 0L) return false
-
-    return (now() - lastRxMs) > STALE_STREAM_MS
+/*
+ * How long to wait without packets before reconnecting the socket: STALE_STREAM_MS, doubling with
+ * each reconnect that brings nothing back, up to MAX_RECONNECT_BACKOFF_MS.
+ */
+private Long reconnectBackoffMs() {
+    int attempts = Math.min(rtLong('reconnectAttempts') as int, 4)
+    return Math.min(STALE_STREAM_MS * (1L << attempts), MAX_RECONNECT_BACKOFF_MS)
 }
 
 void heartbeat() {
     runIn(60, 'heartbeat')
 
     try {
-        if (!pollingEnable || ((state.telnetRecovery ?: false) as Boolean)) return
+        if (!pollingEnable) return
+
+        if ((state.telnetRecovery ?: false) as Boolean) {
+            // finishTelnetRecovery() runs 12 s after the start; if it never did (hub throttling,
+            // restart), do not leave the data socket parked forever.
+            if ((now() - ((state.xportRecoveryStartedMs ?: 0L) as Long)) < 120000L) return
+            logWarn 'Heartbeat: XPort recovery did not finish; resuming the data socket'
+            state.telnetRecovery = false
+            state.xportSaveSent = false
+        }
 
         if (!isRawSocketConnected()) {
-            logDebug 'Heartbeat: raw socket is not connected; reconnecting'
+            logDebug 'Heartbeat: raw socket is not open; connecting'
             connectMwLocal()
             return
         }
 
-        if (streamLooksStale()) {
-            logWarn 'Heartbeat: MagWeb stream is stale; cycling raw socket'
+        Long t = now()
+        Long lastRx = getLastRxMs()
+        Long lastConnect = rtLong('lastConnectMs')
+        Long quietMs = t - Math.max(lastRx, lastConnect)
+
+        if (quietMs > reconnectBackoffMs()) {
+            if (rtLong('silentSinceMs') <= 0L) rtPut('silentSinceMs', lastRx > 0L ? lastRx : lastConnect)
+            Long silentMs = t - rtLong('silentSinceMs')
+            rtPut('reconnectAttempts', rtLong('reconnectAttempts') + 1L)
+            logWarn "Heartbeat: no MagWeb packet for ${(silentMs / 1000L) as int} s; reconnecting raw socket (attempt ${rtLong('reconnectAttempts')}, next wait ${(reconnectBackoffMs() / 1000L) as int} s)"
             connectMwLocal(true)
+            checkDeadStream(silentMs)
             return
         }
 
-        checkDataStale()
+        if (lastRx > 0L && (t - lastRx) <= STALE_STREAM_MS) {
+            checkDataStale()
+        }
     } catch (e) {
-        logErr('MW Local connect failed in heartbeat', e)
+        handleHubException('heartbeat', e)
+    }
+}
+
+/*
+ * The socket is open but the XPort has sent nothing for DEAD_STREAM_RECOVERY_MS: the "stopped
+ * transmitting" failure.  Run the XPort save/exit, which resets it, at most hourly.
+ */
+private void checkDeadStream(Long silentMs) {
+    if (silentMs < DEAD_STREAM_RECOVERY_MS) return
+
+    if (device.currentValue('DataStale') != 'true') {
+        sendEvent(name: 'DataStale', value: 'true')
+        sendEvent(name: 'RecoveryStatus', value: "No packets for ${(silentMs / 60000L) as int} min; MagWeb stream has stopped")
+    }
+
+    if (autoRecoverStale && (now() - ((state.lastStaleRecoveryMs ?: 0L) as Long)) > STALE_RECOVERY_INTERVAL_MS) {
+        state.lastStaleRecoveryMs = now()
+        restartMagWebStream()
+    }
+}
+
+/*
+ * Forget connection tracking without touching decoded values or device attributes.  updated(),
+ * configure() and initialize() (which the hub also runs at boot) used to call clearState(), which
+ * sent a null event for every attribute: about 130 events on each boot, and Home Assistant saw every
+ * sensor go unknown.  Use the clearState command for a full wipe.
+ */
+private void resetRuntimeState() {
+    runtimeCache.remove(device.id as String)
+
+    ['lastRxMs', 'lastRxAt', 'lastChangeMs', 'lastPayload', 'payloadSigVersion', 'rawSocketConnected',
+     'telnetRecovery', 'xportSaveSent', 'frameBuffer'].each { String key ->
+        state.remove(key)
     }
 }
 
@@ -500,7 +683,7 @@ private void initFlow(String msg, boolean connectNow = true) {
     }
 
     closeSocket()
-    clearState()
+    resetRuntimeState()
 
     /*
      * Important:
@@ -537,6 +720,7 @@ void initialize() {
 
 void clearState() {
     logDebug 'Clearing state…'
+    runtimeCache.remove(device.id as String)
 
     List<String> existingStateKeys = []
 
@@ -630,13 +814,20 @@ void parserMagWebLan(String message) {
 
 /* ------------------------------- connections ------------------------------- */
 
+/*
+ * Retry the connection after a close or failure: 15 s, then 30, 60, 120, up to 300 s while it
+ * keeps failing.  (This was a 15-second cron that ran until a connect succeeded.)
+ */
 private void scheduleMw() {
     try {
         safeUnscheduleReconnect()
-        schedule(RETRY_CRON, 'connectMwLocal')
-        logDebug "Scheduled reconnect cron: ${RETRY_CRON}"
+        int failures = Math.min(rtLong('connectFailures') as int, 5)
+        int delay = Math.min(15 * (1 << failures), 300)
+        rtPut('connectFailures', rtLong('connectFailures') + 1L)
+        runIn(delay, 'connectMwLocal')
+        logDebug "Scheduled reconnect in ${delay} s"
     } catch (e) {
-        logErr('scheduleMw() failed', e)
+        handleHubException('scheduleMw', e)
     }
 }
 
@@ -675,14 +866,20 @@ void connectMwLocal(boolean forceReconnect) {
         closeSocket()
 
         logDebug "Opening raw socket <tcp>${ip}:${dataPort}</tcp>"
+        rtPut('lastConnectMs', now())
         interfaces.rawSocket.connect(ip, dataPort, byteInterface: true, readDelay: 250)
+        rtPut('socketOpen', true)
     } catch (e) {
+        rtPut('socketOpen', false)
         logDebug "MW Local connect failed: ${e}"
         scheduleMw()
     }
 }
 
 void closeSocket() {
+    rtPut('socketOpen', false)
+    rtPut('frameBuffer', null)
+
     try {
         interfaces.rawSocket.close()
     } catch (ignored) {
@@ -828,17 +1025,93 @@ void parse(String msg) {
         return
     }
 
-    if (!looksLikeHexPayload(msg)) {
+    String hex = msg?.trim()?.toUpperCase()
+
+    if (!hex || !(hex ==~ /^[0-9A-F]+$/)) {
         logDebug "Ignoring non-MagWeb payload: ${msg?.take(160)}"
         return
     }
 
-    state.lastRxMs = now()
-    state.lastRxAt = new Date().format('yyyy-MM-dd HH:mm:ss', location.timeZone)
-    safeUnscheduleReconnect()
+    // In memory first: this survives even if the rest of parse() throws (see runtimeCache).
+    Long t = now()
+    rtPut('lastRxMs', t)
+    rtPut('reconnectAttempts', null)
+    rtPut('silentSinceMs', null)
+    rtPut('connectFailures', null)
 
-    notePayload(msg.trim())
-    parserMagWebLocal(msg)
+    try {
+        state.lastRxMs = t
+        state.lastRxAt = new Date().format('yyyy-MM-dd HH:mm:ss', location.timeZone)
+        safeUnscheduleReconnect()
+
+        extractFrames(hex).each { String frame ->
+            notePayload(frame)
+            parserMagWebLocal(frame)
+        }
+
+        noteThrottleCleared()
+    } catch (e) {
+        handleHubException('parse', e)
+    }
+}
+
+/*
+ * The raw socket hands over whatever has arrived after readDelay, which is normally one whole frame
+ * but can be part of one or more than one.  Parsing a fragment as if it were a frame decodes the
+ * wrong bytes, so buffer the data and return only complete frames: '#M' (23 4D) at an even offset,
+ * then the frame length in byte 4.
+ */
+private List<String> extractFrames(String hex) {
+    String buf = ((rt().get('frameBuffer') ?: '') as String) + hex
+    List<String> frames = []
+
+    while (buf) {
+        int start = findFrameStart(buf)
+
+        if (start < 0) {
+            // Keep a trailing '23' in case the next read starts with '4D'.
+            buf = buf.endsWith('23') && (buf.length() & 1) == 0 ? '23' : ''
+            break
+        }
+
+        if (start > 0) {
+            logDebug "Discarding ${(start / 2) as int} byte(s) before a frame start"
+            buf = buf.substring(start)
+        }
+
+        if (buf.length() < (FRAME_LENGTH_INDEX + 1) * 2) break
+
+        int frameBytes = Integer.parseInt(buf.substring(FRAME_LENGTH_INDEX * 2, FRAME_LENGTH_INDEX * 2 + 2), 16)
+
+        if (frameBytes < 100 || frameBytes > 200) {
+            // Not a real header (23 4D inside the data); look for the next one.
+            buf = buf.substring(4)
+            continue
+        }
+
+        if (buf.length() < frameBytes * 2) break
+
+        frames << buf.substring(0, frameBytes * 2)
+        buf = buf.substring(frameBytes * 2)
+    }
+
+    if (buf.length() > MAX_FRAME_BUFFER_CHARS) {
+        logWarn "Dropping ${(buf.length() / 2) as int} buffered bytes with no complete frame"
+        buf = ''
+    }
+
+    rtPut('frameBuffer', buf ?: null)
+    return frames
+}
+
+private int findFrameStart(String buf) {
+    int i = buf.indexOf(FRAME_START)
+
+    while (i >= 0 && (i & 1) == 1) {
+        i = buf.indexOf(FRAME_START, i + 1)
+    }
+
+    return i
 }
 
 /* ---------------------------- stale-data check ----------------------------- */
@@ -862,9 +1135,17 @@ private void notePayload(String payload) {
     state.lastPayload = sig
     state.lastChangeMs = now()
     String ts = new Date().format('yyyy-MM-dd HH:mm:ss', location.timeZone)
-    sendEvent(name: 'LastChange', value: ts)
+    state.lastChangeAt = ts
 
+    // The ARC clock changes the data every minute, so publish LastChange at most every 5 minutes
+    // (state.lastChangeAt has the exact time).
     String wasStale = device.currentValue('DataStale')
+
+    if (wasStale == 'true' || (now() - ((state.lastChangeEventMs ?: 0L) as Long)) >= LAST_CHANGE_EVENT_INTERVAL_MS) {
+        state.lastChangeEventMs = now()
+        sendEvent(name: 'LastChange', value: ts)
+    }
+
     if (wasStale != 'false') {
         sendEvent(name: 'DataStale', value: 'false')
         if (wasStale == 'true') {
@@ -876,14 +1157,16 @@ private void notePayload(String payload) {
 /*
  * The MagWeb packet carries a 16-bit sequence counter (bytes 6-7, high byte first) and a
  * two-byte checksum at the end, which change even when it is replaying a frozen snapshot.
- * Compare everything else.  (Masking only byte 7 made the check clear every 256 packets,
- * about 2 h 8 min, when the counter carried into byte 6.)
+ * (Masking only byte 7 made the check clear every 256 packets, about 2 h 8 min, when the
+ * counter carried into byte 6.)  Bytes 8-19 are per-device network status: FF for a device
+ * that is not on the network, and counters that change on every packet for the inverter
+ * (byte 10) and the remote (byte 15), which hid frozen readings.  Compare everything else.
  */
-@Field static final Integer PAYLOAD_SIG_VERSION = 2
+@Field static final Integer PAYLOAD_SIG_VERSION = 3
 
 private String payloadSignature(String payload) {
-    if (payload == null || payload.length() < 20) return payload
-    return payload.substring(0, 12) + payload.substring(16, payload.length() - 4)
+    if (payload == null || payload.length() < 48) return payload
+    return payload.substring(0, 12) + payload.substring(40, payload.length() - 4)
 }
 
 /*
@@ -906,7 +1189,7 @@ private void checkDataStale() {
         int mins = (unchangedMs / 60000L) as int
         logWarn "MagWeb data unchanged for ${mins} min while packets keep arriving; marking DataStale"
         sendEvent(name: 'DataStale', value: 'true')
-        sendEvent(name: 'RecoveryStatus', value: "Data unchanged for ${mins} min (since ${device.currentValue('LastChange') ?: 'unknown'}); MagWeb is probably replaying a stale snapshot")
+        sendEvent(name: 'RecoveryStatus', value: "Data unchanged for ${mins} min (since ${state.lastChangeAt ?: device.currentValue('LastChange') ?: 'unknown'}); MagWeb is probably replaying a stale snapshot")
     }
 
     if (autoRecoverStale && (now() - ((state.lastStaleRecoveryMs ?: 0L) as Long)) > STALE_RECOVERY_INTERVAL_MS) {
@@ -915,32 +1198,10 @@ private void checkDataStale() {
     }
 }
 
-private boolean looksLikeHexPayload(String msg) {
-    if (!msg) return false
-
-    String trimmed = msg.trim()
-
-    return trimmed.length() >= 40 && (trimmed.length() % 2 == 0) && trimmed ==~ /(?i)^[0-9a-f]+$/
-}
-
 void socketStatus(String message) {
     if (message.contains('status: open')) {
-        state.rawSocketConnected = true
+        rtPut('socketOpen', true)
         logDebug 'Connected'
-        return
-    }
-
-    if (message.contains('Stream closed')) {
-        state.rawSocketConnected = false
-        logDebug 'Connection closed'
-        scheduleMw()
-        return
-    }
-
-    if (message.contains('Socket closed')) {
-        state.rawSocketConnected = false
-        logDebug 'Connection closed'
-        scheduleMw()
         return
     }
 
@@ -949,14 +1210,25 @@ void socketStatus(String message) {
         return
     }
 
-    if (message.contains('failure:')) {
-        state.rawSocketConnected = false
-        logDebug "Connection failed: ${message}"
-        scheduleMw()
+    /*
+     * Closing the old socket in connectMwLocal(true) reports "closed" a moment later, after the new
+     * socket is already open.  Treating that as a drop reconnected a second time.
+     */
+    if ((now() - rtLong('lastConnectMs')) < 5000L) {
+        logDebug "Ignoring socket status just after connecting: ${message}"
         return
     }
 
-    logDebug "Connection lost, unknown reason: ${message}"
+    rtPut('socketOpen', false)
+
+    if (message.contains('Stream closed') || message.contains('Socket closed')) {
+        logDebug 'Connection closed'
+    } else if (message.contains('failure:')) {
+        logDebug "Connection failed: ${message}"
+    } else {
+        logDebug "Connection lost, unknown reason: ${message}"
+    }
+
     scheduleMw()
 }
 
@@ -1236,16 +1508,80 @@ void parserMagWebLocal(String msg) {
         }
     }
 
-    applyDerivedValues(results)
-
-    Map calc = calcSocAndEta(results)
-    results.EnergyRate = calc.EnergyRateStr
-
-    if (calc.Power != null) {
-        results.power = calc.Power
+    // Diagnostics: per-device network status bytes, and the byte just before the BMK block
+    // (expected to be the BMK packet id, 0x81, while the BMK is present; not yet confirmed).
+    if (chunks.size() > 103) {
+        results.networkStatus = chunks[8..19].join(' ')
+        results.bmkHeader = chunks[103]
     }
 
+    if (results.RemoteClockHour != null && results.RemoteClockMinute != null) {
+        results.RemoteTime = String.format('%02d:%02d', results.RemoteClockHour as int, results.RemoteClockMinute as int)
+    }
+
+    boolean bmkOk = bmkLooksValid(results)
+
+    if (!bmkOk) {
+        // Null, not removed, so state stops showing the junk values too.
+        magWebFields.findAll { it.group == 'bmk' }.each { Map field ->
+            results[field.name] = null
+            field.aliases?.each { String alias -> results[alias] = null }
+        }
+    }
+
+    results.BmkStatus = bmkOk ? 'present' : 'not present'
+
+    applyDerivedValues(results)
+
+    if (bmkOk) {
+        Map calc = calcSocAndEta(results)
+        results.EnergyRate = calc.EnergyRateStr
+
+        if (calc.Power != null) {
+            results.power = calc.Power
+        }
+    } else {
+        results.EnergyRate = 'BMK not present'
+        bmkPublishAttrs.each { String attr -> results[attr] = null }
+    }
+
+    Object prevBmkOk = rt().get('bmkOk')
+
+    if (prevBmkOk == null ? !bmkOk : (prevBmkOk as Boolean) != bmkOk) {
+        if (bmkOk) {
+            logInfo 'Battery monitor (BMK) data is back'
+        } else {
+            logWarn "Battery monitor (BMK) data is missing or invalid (the MagWeb is not hearing a BMK); publishing inverter DC volts as voltage. Raw BMK block: ${chunks.size() > 120 ? chunks[103..120].join(' ') : 'short frame'}"
+        }
+    }
+    rt().put('bmkOk', bmkOk)
+
     generateEvents(results)
+}
+
+/*
+ * The BMK block is only real when it agrees with itself and with the inverter, which measures the
+ * same battery bank.  The junk the MagWeb sends with no BMK on the network fails these easily.
+ */
+private boolean bmkLooksValid(Map r) {
+    if (r.StateOfCharge == null || r.BatteryVolts == null || r.BatteryAmps == null) return false
+
+    BigDecimal soc = r.StateOfCharge as BigDecimal
+    BigDecimal volts = r.BatteryVolts as BigDecimal
+    BigDecimal amps = r.BatteryAmps as BigDecimal
+
+    if (soc < 0G || soc > 100G) return false
+    if (volts < 8G || volts > 66G) return false
+    if (amps.abs() > 1000G) return false
+
+    BigDecimal invVolts = r.InverterVoltsDC != null ? (r.InverterVoltsDC as BigDecimal) : 0G
+
+    if (invVolts > 0G) {
+        BigDecimal tolerance = [2.0G, invVolts * 0.15G].max()
+        if ((volts - invVolts).abs() > tolerance) return false
+    }
+
+    return true
 }
 
 private void parseField(Map results, List<String> chunks, Map field) {
@@ -1344,9 +1680,26 @@ private Object formatFieldAlias(String formatter, Object value) {
 }
 
 private void applyDerivedValues(Map results) {
-    if (results.BatterySize != null && results.BatteryVolts != null) {
+    /*
+     * voltage: the BMK's reading when the BMK block is valid, otherwise the inverter's DC volts
+     * (same battery bank, 0.1 V resolution).  VoltageSource says which.
+     */
+    if (results.BatteryVolts != null) {
+        results.voltage = results.BatteryVolts
+        results.VoltageSource = 'BMK'
+    } else if (results.InverterVoltsDC != null && (results.InverterVoltsDC as BigDecimal) > 0G) {
+        results.voltage = results.InverterVoltsDC
+        results.VoltageSource = 'Inverter'
+    } else {
+        results.voltage = null
+        results.VoltageSource = 'none'
+    }
+
+    results.voltageStr = results.voltage != null ? formatFieldAlias('voltageString', results.voltage) : null
+
+    if (results.BatterySize != null && results.voltage != null) {
         results.TotalEnergy =
-            ((results.BatterySize as BigDecimal) * (results.BatteryVolts as BigDecimal)) / 1000G
+            ((results.BatterySize as BigDecimal) * (results.voltage as BigDecimal)) / 1000G
     }
 
     if (results.BatterySize != null && results.BatteryAmpHourInOut != null) {
@@ -1379,7 +1732,8 @@ void generateEvents(Map results) {
         if (key == 'LastUpdate') return
 
         if (state[key] != v) {
-            valuesChanged += 1
+            // The network status bytes change on every packet; they are not readings.
+            if (!(key in ['networkStatus', 'bmkHeader'])) valuesChanged += 1
             state[key] = v
         }
 
@@ -1388,9 +1742,20 @@ void generateEvents(Map results) {
          * state changed: otherwise attributes that were deleted (hub restore, clearing
          * current states) never come back while the readings stay the same.
          */
-        if (publishAttrs.contains(key) && device.currentValue(key)?.toString() != v?.toString()) {
-            sendEvent(name: key, value: v)
-            logDebug "Updated ${key}: ${v}"
+        if (publishAttrs.contains(key)) {
+            String current = device.currentValue(key)?.toString()
+            if (current == 'null') current = null
+
+            if (v == null) {
+                // Hubitat ignores sendEvent() with a null value, so delete the current state.
+                if (current != null) {
+                    device.deleteCurrentState(key)
+                    logDebug "Cleared ${key}"
+                }
+            } else if (current != v.toString()) {
+                sendEvent(name: key, value: v)
+                logDebug "Updated ${key}: ${v}"
+            }
         }
     }
 
