@@ -1,330 +1,247 @@
-/* groovylint-disable ConsecutiveBlankLines */
+/* groovylint-disable DuplicateStringLiteral, LineLength */
 /*
+ *  SnekTek Solar Module
  *
- * SnekTek Solar Module
- * REST API / JSON Monitoring
- * http://snektekip/cur_data
- * 
+ *  Polls the JSON page of a SnekTek solar module: http://<module>/cur_data
+ *  Works with the stock firmware and with its ESPHome replacement (renogy-esp8266-bridge).
  *
- *  Copyright 2025 Anthony Uwadia
+ *  Copyright 2025-2026 Anthony Uwadia
  *
  *  Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
  *  in compliance with the License. You may obtain a copy of the License at:
- *  
+ *
  *      http://www.apache.org/licenses/LICENSE-2.0
  *
  *  Unless required by applicable law or agreed to in writing, software distributed under the License is distributed
  *  on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License
  *  for the specific language governing permissions and limitations under the License.
- *
  */
-import hubitat.device.HubAction
-import hubitat.device.Protocol
 import groovy.json.JsonSlurper
+import groovy.transform.Field
+
+@Field static final String DRIVER_VERSION = '2.0.0'
+// Failed polls in a row before the module is reported offline.
+@Field static final Integer OFFLINE_AFTER_FAILURES = 6
+// The module still answers, but its charge controller has been silent for this long.
+@Field static final Integer STALE_AFTER_SECONDS = 60
+// The stock firmware sends 4.294967e9 for values the controller does not provide.
+@Field static final BigDecimal NOT_AVAILABLE = 4294000000G
+
+// JSON key -> attributes. The first name is the original one; the rest are Hubitat's standard
+// names, which Home Assistant and most apps look for.
+@Field static final List<Map> READINGS = [
+    [key: 'bt.v',                  names: ['BatteryVolt', 'voltage'],     unit: 'V'],
+    [key: 'bt.c',                  names: ['BatteryAmp', 'amperage'],     unit: 'A'],
+    [key: 'bt.s',                  names: ['BatterySoC'],                 unit: '%'],
+    [key: 'bt.v.mi',               names: ['BatteryVoltMinToday'],        unit: 'V'],
+    [key: 'bt.v.m',                names: ['BatteryVoltMaxToday'],        unit: 'V'],
+    [key: 'bt.t',                  names: ['BatteryTemp'],                temperature: true],
+    [key: 'pv.v',                  names: ['SolarVolt'],                  unit: 'V'],
+    [key: 'pv.c',                  names: ['SolarAmp'],                   unit: 'A'],
+    [key: 'pv.p',                  names: ['SolarWatt', 'power'],         unit: 'W'],
+    [key: 'pv.p.m',                names: ['SolarWattMaxToday'],          unit: 'W'],
+    [key: 'pvGenToday',            names: ['SolarWattToday'],             unit: 'kWh'],
+    [key: 'pvGenTotal',            names: ['energy'],                     unit: 'kWh'],
+    [key: 'ld.p',                  names: ['LoadWatt'],                   unit: 'W'],
+    [key: 'eq.t',                  names: ['ControllerTemp'],             temperature: true],
+    [key: 'sn.at',                 names: ['temperature'],                temperature: true],
+    [key: 'sn.ah',                 names: ['Humidity', 'humidity'],       unit: '%'],
+    [key: 'sn.ap',                 names: ['pressure'],                   unit: 'hPa', scale: 10G],
+    [key: 'sn.l',                  names: ['illuminance'],                unit: 'lx'],
+    [key: 'chargingState',         names: ['ChargingState']],
+    [key: 'faults',                names: ['Faults']],
+    [key: 'controllerModel',       names: ['ControllerModel']],
+    [key: 'firmwareVersion',       names: ['FirmwareVersion']]
+]
 
 metadata {
-    definition (name: "SnekTek Solar Module", namespace: "elitexen", author: "Anthony Uwadia") {
-        capability "Sensor"
-        capability "Configuration"
-        capability "Initialize"
-        capability "Polling"
-        
-        capability "Illuminance Measurement"
-        capability "Energy Meter"
-        capability "Power Meter"
-        capability "Battery"
-        capability "VoltageMeasurement"
-        capability "Temperature Measurement"
-        capability "RelativeHumidityMeasurement"
-        
-        capability "PowerMeter"
-        capability "EnergyMeter"
-        
-        attribute "BatteryVolt", "number"
-        attribute "SolarVolt", "number"
-        attribute "BatteryAmp", "number"
-        attribute "SolarAmp", "number"
-        attribute "BatterySoC", "number"
-        attribute "SolarWatt", "number"
-        attribute "SolarWattToday", "number"
-        attribute "battery", "number"
+    definition(name: 'SnekTek Solar Module', namespace: 'elitexen', author: 'Anthony Uwadia',
+               importUrl: 'https://raw.githubusercontent.com/elitexen/Hubitat/main/drivers/SnekTek_Solar_Module.groovy') {
+        capability 'Sensor'
+        capability 'Configuration'
+        capability 'Initialize'
+        capability 'Polling'
+        capability 'Refresh'
+
+        capability 'Battery'
+        capability 'CurrentMeter'
+        capability 'EnergyMeter'
+        capability 'IlluminanceMeasurement'
+        capability 'PowerMeter'
+        capability 'PressureMeasurement'
+        capability 'RelativeHumidityMeasurement'
+        capability 'TemperatureMeasurement'
+        capability 'VoltageMeasurement'
+
+        attribute 'BatteryVolt', 'number'
+        attribute 'SolarVolt', 'number'
+        attribute 'BatteryAmp', 'number'
+        attribute 'SolarAmp', 'number'
+        attribute 'BatterySoC', 'number'
+        attribute 'SolarWatt', 'number'
+        attribute 'SolarWattToday', 'number'
+        attribute 'Humidity', 'number'
+
+        attribute 'BatteryTemp', 'number'
+        attribute 'BatteryVoltMinToday', 'number'
+        attribute 'BatteryVoltMaxToday', 'number'
+        attribute 'SolarWattMaxToday', 'number'
+        attribute 'LoadWatt', 'number'
+        attribute 'ControllerTemp', 'number'
+        attribute 'ChargingState', 'string'
+        attribute 'Faults', 'string'
+        attribute 'ControllerModel', 'string'
+        attribute 'FirmwareVersion', 'string'
+
+        attribute 'healthStatus', 'enum', ['online', 'offline']
+        attribute 'DataStale', 'enum', ['true', 'false']
     }
 }
 
 preferences {
-    section("Status") {
-        input name: "pollingEnable", type: "bool", title: "Enable Polling", defaultValue: true
-    }
-    section("SnekTek Parameters") {
-        input "snIP", "text", title: "SnekTek IP Address", defaultValue: "192.168.123.15", required: true
-        input "snPath", "text", title: "REST Data Path", defaultValue: "cur_data", required: true
-        input "MaxWatts", "number", title: "Max Solar Watts", defaultValue: 0, required: true
-    }
-    section("Debugging") {
-        input name: "logEnable", type: "bool", title: "Enable debug logging", defaultValue: true
-    }
-} 
-
-
-
-
-
-
-def logDebug(msg) {
-    if (logEnable) log.debug msg
+    input name: 'pollingEnable', type: 'bool', title: 'Enable polling', defaultValue: true
+    input name: 'pollSeconds', type: 'enum', title: 'Poll every', options: ['10': '10 seconds', '15': '15 seconds', '30': '30 seconds', '60': '1 minute'], defaultValue: '10'
+    input name: 'snIP', type: 'text', title: 'Module IP address', required: true
+    input name: 'snPath', type: 'text', title: 'Data path', defaultValue: 'cur_data', required: true
+    input name: 'batteryShows', type: 'enum', title: 'The "battery" attribute shows', options: ['solar': 'Solar output, % of max watts', 'soc': 'Battery state of charge'], defaultValue: 'solar'
+    input name: 'MaxWatts', type: 'number', title: 'Max solar watts', defaultValue: 0, required: true
+    input name: 'logEnable', type: 'bool', title: 'Enable debug logging (turns off after 30 minutes)', defaultValue: false
 }
 
-def disableLogging() {
-    log.warn "debug logging disabled..."
-    device.updateSetting("logEnable", [value: "false", type: "bool"])
-}
+void installed() { start() }
 
+void updated() { start() }
 
-def trytounschedule() {
-    try {
-        unschedule()
-    } catch (e) {
-        log.error("caught exception", e)
-    }
-}
+void configure() { start() }
 
-def initMethods(String msg) {
-    log.debug "About to Init"
-    log.debug msg
-    
-    log.warn "debug logging is: ${logEnable == true}"
-    if (logEnable) runIn(1800, disableLogging)
+void initialize() { start() }
 
-    trytounschedule()
-    clearState()
+void refresh() { requestData() }
 
-    if (pollingEnable) runIn(10, poll)
-    log.debug "Done with Init"
-}
-
-
-def updated() {
-    initMethods("updated...")
-}
-
-def installed() {
-    initMethods("installed...")
-}
-
-def configure() {
-    initMethods("configured...")
-}
-
-def initialize() {
-    initMethods("initialized...")
-}
-
-def clearState() {
-    logDebug "Clearing State:"
-    for (entry in state) {
-        logDebug "$entry.key = $entry.value"
-        state[entry.key] = ""
-    }
+// A fixed schedule keeps going even if one request is lost.
+private void start() {
+    unschedule()
     state.clear()
+    state.driverVersion = DRIVER_VERSION
+    state.failures = 0
+    if (logEnable) { runIn(1800, 'disableLogging') }
+    if (pollingEnable == false) {
+        log.info 'Polling is off'
+        return
+    }
+    Integer seconds = (settings.pollSeconds ?: '10') as Integer
+    schedule(seconds >= 60 ? '0 * * * * ?' : "0/${seconds} * * * * ?", 'poll')
+    requestData()
 }
 
-def refresh() {
-    poll()
+void disableLogging() {
+    log.info 'Debug logging turned off'
+    device.updateSetting('logEnable', [value: 'false', type: 'bool'])
 }
 
-def poll() {
-    if (!pollingEnable) return
-    // void asynchttpGet(String callbackMethod, Map params, Map data = null)
-    logDebug "Executing 'poll'"
-    def params = [
-    
-        uri: "http://${settings.snIP}/${settings.snPath}",
-        contentType: 'application/json'
-    ]
-    
-    asynchttpGet('parse', params)
+void poll() {
+    // First run after replacing an older driver version: set up the new schedule.
+    if (state.driverVersion != DRIVER_VERSION) {
+        start()
+        return
+    }
+    if (pollingEnable != false) { requestData() }
 }
 
+private void requestData() {
+    if (!settings.snIP) {
+        log.warn 'Set the module IP address in the preferences'
+        return
+    }
+    String path = (settings.snPath ?: 'cur_data').replaceAll('^/+', '')
+    asynchttpGet('handleResponse', [uri: "http://${settings.snIP}/${path}", contentType: 'application/json', timeout: 8])
+}
 
-def parse(response, data) {
-    
+// Reply to a request that the previous driver version sent just before it was replaced.
+void parse(response, data) { poll() }
+
+void handleResponse(response, data) {
+    Map json = null
     try {
-        logDebug "status of post call is: ${response.status}"
-        logDebug "response Data: \n ${response.data}\n"
-        
-        if (response.status == 200) {
-            processData response.data
+        if (!response.hasError() && response.status == 200) {
+            Object parsed = new JsonSlurper().parseText(response.data)
+            if (parsed instanceof Map) { json = parsed }
         }
     } catch (Exception ex) {
-        logDebug "Error parsing data: ${ex}"
+        logDebug "Unreadable reply: ${ex.message}"
     }
-    if (pollingEnable) runIn(10, poll)
+    if (json == null) {
+        countFailure(response)
+        return
+    }
+    state.failures = 0
+    publish('healthStatus', 'online')
+    processData(json)
 }
 
-def processData(data) {
-    
-    // Define friendly attribute names
-    def friendlyNames = [
-        "acLoadConToday": "AC Load Consumption Today",
-        "acLoadConTotal": "Total AC Load Consumption",
-        "bt.c": "BatteryAmp",
-        "bt.s": "BatterySoC",
-        "bt.t": "Battery Temp",
-        "bt.v": "BatteryVolt",
-        "btAcChgToday": "Battery AC Charge Today",
-        "btAcChgTotal": "Total Battery AC Charge",
-        "btDchgToday": "Battery Discharge Today",
-        "btDchgTotal": "Total Battery Discharge",
-        "controllerBrand": "Controller Brand",
-        "controllerModel": "Controller Model",
-        "controllerType": "Controller Type",
-        "dcLoadConToday": "DC Load Consumption Today",
-        "dcLoadConTotal": "Total DC Load Consumption",
-        "eq.sdintv": "Module Volt",
-        "eq.t": "Equipment Temp",
-        "firmwareVersion": "Firmware Version",
-        "pv.c": "SolarAmp",
-        "pv.p": "SolarWatt",
-        "pv.v": "SolarVolt",
-        "pvGenToday": "SolarWattToday",
-        "pvGenTotal": "Total Solar Generation",
-        "sn.ah": "Humidity",
-        "sn.ap": "Ambient Pressure",
-        "sn.at": "Ambient Temp",
-        "t": "Timestamp"
-    ]
-
-    def alertValues = ["SolarWattToday","BatteryAmp","BatteryVolt","SolarAmp","SolarVolt","SolarWatt","Humidity"]
-                       
-    // Parse JSON data
-    def slurper = new JsonSlurper()
-    def json = slurper.parseText(data)
-    
-    // Store parsed data with friendly attribute names in a Map
-    def results = [:]
-    friendlyNames.each { key, value ->
-        results[value] = json[key]
+private void countFailure(response) {
+    Integer failures = ((state.failures ?: 0) as Integer) + 1
+    state.failures = failures
+    logDebug "Poll failed (${failures} in a row), status ${response?.status}"
+    if (failures == OFFLINE_AFTER_FAILURES) {
+        log.warn "No answer from ${settings.snIP} after ${failures} tries"
+        publish('healthStatus', 'offline')
+        publish('DataStale', 'true')
     }
-    
-    logDebug "results = ${results}"
-    
-    results.each { name, value ->
-        if (state[name] != value) {
-            state[name] = value
-            if (alertValues.contains(name)) {
-                sendEvent(name: name, value: value)
-                logDebug "Value Updated: ${name}:${value}"
+}
+
+private void processData(Map json) {
+    logDebug "Data: ${json}"
+    // The stock firmware does not report dataAge; treat its data as current.
+    boolean stale = json.containsKey('dataAge') && (json.dataAge == null || json.dataAge > STALE_AFTER_SECONDS)
+    publish('DataStale', stale ? 'true' : 'false')
+    // Old readings must not look like new ones.
+    if (stale) { return }
+
+    READINGS.each { Map reading ->
+        Object value = json[reading.key]
+        if (value == null || value == '') { return }
+        String unit = reading.unit
+        if (value instanceof Number) {
+            BigDecimal number = value as BigDecimal
+            if (number >= NOT_AVAILABLE) { return }
+            if (reading.scale) { number = (number * reading.scale).setScale(1, BigDecimal.ROUND_HALF_UP) }
+            if (reading.temperature) {
+                unit = "°${location.temperatureScale}"
+                if (location.temperatureScale == 'F') { number = (number * 1.8G + 32G).setScale(1, BigDecimal.ROUND_HALF_UP) }
             }
-            if (name == "SolarWatt") {
-                def battery = Math.round(value * 100 / MaxWatts)
-                sendEvent(name: "battery", value: battery)
-            }
+            value = number
         }
+        reading.names.each { String name -> publish(name, value, unit) }
     }
-    
-    logDebug "Done processing the data"
+    publishBattery(json)
 }
 
+private void publishBattery(Map json) {
+    if (settings.batteryShows == 'soc') {
+        if (json['bt.s'] != null) { publish('battery', json['bt.s'] as BigDecimal, '%') }
+        return
+    }
+    BigDecimal maxWatts = (settings.MaxWatts ?: 0) as BigDecimal
+    if (maxWatts > 0G && json['pv.p'] != null) {
+        publish('battery', ((json['pv.p'] as BigDecimal) * 100G / maxWatts).setScale(0, BigDecimal.ROUND_HALF_UP), '%')
+    }
+}
 
+// Sends an event only when the value changed.
+private void publish(String name, Object value, String unit = null) {
+    Object current = device.currentValue(name)
+    if (current != null) {
+        boolean same = (value instanceof Number && current instanceof Number) ?
+            (current as BigDecimal).compareTo(value as BigDecimal) == 0 : current.toString() == value.toString()
+        if (same) { return }
+    }
+    Map event = [name: name, value: value]
+    if (unit) { event.unit = unit }
+    sendEvent(event)
+    logDebug "${name}: ${value}${unit ?: ''}"
+}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-/*
-    Sample Json:
-    {
-        "t":1708819330
-        ,"controllerType":"renogy-rs232"
-        ,"controllerModel":"model-placeholder"
-        ,"controllerBrand":"brand-placeholder"
-        ,"firmwareVersion":"6.1-3360eb-2023-03-07-03-57"
-        ,"pv.v":19.2
-        ,"pv.c":3.38
-        ,"pv.p":65
-        ,"bt.v":14.5
-        ,"bt.s":100
-        ,"bt.c":4.29
-        ,"bt.t":25
-        ,"eq.t":16
-        ,"1d.c":0
-        ,"1d.v":0
-        ,"ld.p":0
-        ,"sn.1":0
-        ,"sn.ah":38.6
-        ,"sn.ap":101.2666
-        ,"sn.at":15.4
-        ,"sn.l.m":0.1
-        ," sn.ah.m":67.6
-        ,"sn.ap.m":101.5633
-        ,"sn.at.m":16.4
-        ,"sn.l.mi":0
-        ,"sn.ah.mi":28.3
-        ,"sn.ap.mi":101.1806
-        ,"sn.at.mi":8.4
-        ,"pv.v.m":21.9
-        ,"pv.c.m":30.28
-        ,"pv.p.m":524
-        ,"t.v.m":14.6
-        ,"t.c.m":3 5.65
-        ,"bt.t.m":25
-        ,"eq.t.m":24
-        ,"1d.c.m":0
-        ,"1d.v.m":0
-        ,"ld.p.m":0
-        ,"pv.v.mi":15.1
-        ,"pv.c.mi":0.22
-        ,"pv.p.mi":5
-        ,"bt.v.mi":13.3
-        ,"bt.c.mi":0.33
-        ,"bt.t.mi":25
-        ,"eq.t.mi":10
-        ,"ld.c.mi":0
-        ,"ld.v .mi":0
-        ,"1d.p.mi":0
-        ,"eq.sdintv":3.426
-        ,"pvGenToday":1.363
-        ,"pvGenYesterday":4.294967e9
-        ,"pvGenMonth":4.294967e9
-        ,"pvGenYear":4.294967e9
-        ,"pvGenTotal":1682.688
-        ,"btAcChgToday":4.294967e9
-        ,"btAcChgTotal":4.294967e9
-        ,"btDchgToday":4.294967e9
-        ,"btDchgTotal":4.294967e9
-        ,"acLoadConToday":4.294967e9
-        ,"acLoadConTotal":4.294967e9
-        ,"dcLoadConToday":0
-        ,"dcLoadConTotal":0.105
-    } 
-
-
-*/
+private void logDebug(String message) {
+    if (logEnable) { log.debug message }
+}
